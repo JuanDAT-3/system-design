@@ -1,11 +1,13 @@
 import hashlib
 import json
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 
-from dominio.errores import (HorarioNoPermitidoError, LimiteDiarioError, OfertaNoVigenteError,
-                             OperacionNoAutorizadaError, RecursoNoDisponibleError, ReglaDeNegocioError,
-                             ReservaNoActivaError, SolicitanteSuspendidoError, ValorInvalidoError)
+from dominio.errores import (ConflictoDeVersionError, HorarioNoPermitidoError, LimiteDiarioError,
+                             OfertaNoVigenteError, OperacionNoAutorizadaError, RecursoNoDisponibleError,
+                             ReglaDeNegocioError, ReservaNoActivaError, SolicitanteSuspendidoError,
+                             ValorInvalidoError)
 from dominio.franja import Franja
 
 
@@ -24,10 +26,18 @@ class Respuesta:
     instancia: str = ""
 
 
+class Cuerpo(dict):
+    """Cuerpo JSON: si falta un campo obligatorio es un 400, no un 404."""
+
+    def __missing__(self, campo):
+        raise ValorInvalidoError(f"Falta el campo: {campo}")
+
+
 ERRORES = [
     (ValorInvalidoError, 400), (SolicitanteSuspendidoError, 403), (OperacionNoAutorizadaError, 403),
     (RecursoNoDisponibleError, 409), (LimiteDiarioError, 409), (ReservaNoActivaError, 409),
-    (OfertaNoVigenteError, 410), (HorarioNoPermitidoError, 422), (ReglaDeNegocioError, 422), (KeyError, 404),
+    (ConflictoDeVersionError, 409), (OfertaNoVigenteError, 410), (HorarioNoPermitidoError, 422),
+    (ReglaDeNegocioError, 422), (KeyError, 404), (IndexError, 404), (ValueError, 400), (TypeError, 400),
 ]
 
 
@@ -72,6 +82,7 @@ class ApiReservaU:
 
     def _enrutar(self, sol: Solicitud) -> Respuesta:
         partes = sol.ruta.strip("/").split("/")
+        sol = Solicitud(sol.metodo, sol.ruta, Cuerpo(sol.cuerpo), sol.cabeceras)
         try:
             version, recurso = partes[0], partes[1]
             if recurso == "disponibilidad" and sol.metodo == "GET":
@@ -86,11 +97,11 @@ class ApiReservaU:
                 return Respuesta(200, {"id": vista.id_reserva, "estado": vista.estado.value}, self.nombre)
             if version == "v2" and recurso == "lista-espera" and sol.metodo == "POST":
                 c = sol.cuerpo
-                pos = self._casos["unirse"].ejecutar(c["usuario"], c["recurso"], c.get("parte", "unica"), self._franja_v2(c))
+                pos = self._casos["unirse"].ejecutar(c["usuario"], c["recurso"], c.get("parte"), self._franja_v2(c))
                 return Respuesta(201, {"posicion": pos}, self.nombre)
             if version == "v2" and recurso == "ofertas" and partes[2] == "aceptar" and sol.metodo == "POST":
                 c = sol.cuerpo
-                vista = self._casos["aceptar"].ejecutar(c["usuario"], c["recurso"], c.get("parte", "unica"), self._franja_v2(c))
+                vista = self._casos["aceptar"].ejecutar(c["usuario"], c["recurso"], c.get("parte"), self._franja_v2(c))
                 return Respuesta(201, self._formato_v2(vista), self.nombre)
             if version == "v2" and recurso == "pagos" and sol.metodo == "POST":
                 c = sol.cuerpo
@@ -101,6 +112,8 @@ class ApiReservaU:
         except tuple(e for e, _ in ERRORES) as e:
             codigo = next(c for tipo, c in ERRORES if isinstance(e, tipo))
             return Respuesta(codigo, {"error": str(e).strip("'")}, self.nombre)
+        except Exception as e:
+            return Respuesta(500, {"error": f"Error interno: {e}"}, self.nombre)
 
     @staticmethod
     def _franja_v1(c: dict) -> Franja:
@@ -116,7 +129,7 @@ class ApiReservaU:
 
     def _reservar(self, version: str, c: dict) -> dict:
         franja = self._franja_v1(c) if version == "v1" else self._franja_v2(c)
-        parte = c.get("parte", "unica")
+        parte = c.get("parte")
         vista = self._casos["reservar"].ejecutar(c["usuario"], c["recurso"], parte, franja)
         cuerpo = self._formato_v1(vista) if version == "v1" else self._formato_v2(vista)
         if vista.requiere_garantia:
@@ -146,6 +159,7 @@ class BalanceadorDeCarga:
         self.instancias = instancias
         self.traza = traza
         self._turno = 0
+        self._candado = threading.Lock()
 
     def _sana(self, instancia: ApiReservaU) -> bool:
         try:
@@ -162,8 +176,9 @@ class BalanceadorDeCarga:
 
     def enviar(self, sol: Solicitud) -> Respuesta:
         for _ in range(len(self.instancias)):
-            instancia = self.instancias[self._turno % len(self.instancias)]
-            self._turno += 1
+            with self._candado:
+                instancia = self.instancias[self._turno % len(self.instancias)]
+                self._turno += 1
             if not self._sana(instancia):
                 self.traza.paso(f"[Balanceador] {instancia.nombre} no pasa el health check: se salta")
                 continue

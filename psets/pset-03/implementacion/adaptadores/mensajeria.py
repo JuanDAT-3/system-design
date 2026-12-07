@@ -7,10 +7,12 @@ from dominio.notificaciones import Aviso, EstadoAviso
 
 
 class ColaEnMemoria(ColaMensajes):
-    """Cola con temas y cola de mensajes muertos."""
+    """Cola con temas y cola de mensajes muertos (en producción, RabbitMQ o SQS).
+    Un mensaje recibido queda "en vuelo" y solo sale de la cola cuando el trabajador lo confirma."""
 
     def __init__(self):
         self._temas: dict[str, deque] = {}
+        self._en_vuelo: dict[str, list] = {}
         self.muertos: list[dict] = []
         self._candado = threading.Lock()
 
@@ -21,23 +23,33 @@ class ColaEnMemoria(ColaMensajes):
     def recibir(self, tema):
         with self._candado:
             cola = self._temas.get(tema)
-            return cola.popleft() if cola else None
+            if not cola:
+                return None
+            mensaje = cola.popleft()
+            self._en_vuelo.setdefault(tema, []).append(mensaje)
+            return mensaje
+
+    def confirmar(self, tema, mensaje):
+        with self._candado:
+            self._en_vuelo[tema].remove(mensaje)
 
     def devolver(self, tema, mensaje):
         with self._candado:
+            self._en_vuelo[tema].remove(mensaje)
             self._temas.setdefault(tema, deque()).append(mensaje)
 
-    def a_muertos(self, mensaje):
+    def a_muertos(self, tema, mensaje):
         with self._candado:
+            self._en_vuelo[tema].remove(mensaje)
             self.muertos.append(mensaje)
 
     def pendientes(self, tema) -> int:
         with self._candado:
-            return len(self._temas.get(tema, ()))
+            return len(self._temas.get(tema, ())) + len(self._en_vuelo.get(tema, ()))
 
 
 class NotificadorCorreoInstitucional(Notificador):
-    """Adaptador del puerto Notificador para Campus Norte (antes era Abstract Factory)."""
+    """Adaptador del puerto Notificador para Campus Norte (antes, producto de la Abstract Factory)."""
 
     def __init__(self, traza: Trazador):
         self.traza = traza
@@ -77,15 +89,18 @@ class TrabajadorNotificaciones:
         maximo = ConfiguracionReglas().intentos_notificacion
         for _ in range(self.cola.pendientes("notificaciones")):
             msg = self.cola.recibir("notificaciones")
-            aviso = Aviso(msg["id"], msg["destinatario"], msg["sede"], msg["mensaje"], msg.get("intentos", 0))
+            if msg is None:
+                return
+            aviso = Aviso(msg["id"], msg["contacto"], msg["sede"], msg["mensaje"], msg.get("intentos", 0))
             try:
                 self.notificadores[aviso.sede].enviar(aviso.destinatario, aviso.contenido)
                 aviso.registrar_intento(True, maximo)
+                self.cola.confirmar("notificaciones", msg)
             except ConnectionError as e:
                 estado = aviso.registrar_intento(False, maximo)
                 msg["intentos"] = aviso.intentos
                 if estado is EstadoAviso.MUERTO:
-                    self.cola.a_muertos(msg)
+                    self.cola.a_muertos("notificaciones", msg)
                     self.traza.paso(f"   [Trabajador] {aviso.id_aviso} falló {aviso.intentos} veces ({e}): pasa a la cola de mensajes muertos")
                 else:
                     self.cola.devolver("notificaciones", msg)
@@ -93,18 +108,30 @@ class TrabajadorNotificaciones:
 
 
 class TrabajadorPagos:
-    """Consume la cola de resultados y se la entrega al contexto Pagos."""
+    """Consume la cola de resultados. Confirma cada mensaje después de que Pagos lo aplicó; 3 fallos y va a la DLQ."""
 
-    def __init__(self, cola: ColaEnMemoria, servicio_pagos):
+    def __init__(self, cola: ColaEnMemoria, servicio_pagos, traza: Trazador):
         self.cola = cola
         self.servicio = servicio_pagos
+        self.traza = traza
 
     def procesar(self) -> None:
-        while True:
+        maximo = ConfiguracionReglas().intentos_notificacion
+        for _ in range(self.cola.pendientes("pagos")):
             msg = self.cola.recibir("pagos")
             if msg is None:
                 return
-            self.servicio.procesar_resultado(msg)
+            try:
+                self.servicio.procesar_resultado(msg)
+                self.cola.confirmar("pagos", msg)
+            except Exception as e:
+                msg["intentos"] = msg.get("intentos", 0) + 1
+                if msg["intentos"] >= maximo:
+                    self.cola.a_muertos("pagos", msg)
+                    self.traza.paso(f"   [Trabajador de Pagos] {msg['id_reserva']} falló {maximo} veces ({e}): pasa a la cola de mensajes muertos")
+                else:
+                    self.cola.devolver("pagos", msg)
+                    self.traza.paso(f"   [Trabajador de Pagos] {msg['id_reserva']} falló ({e}): queda en la cola")
 
 
 class PasarelaPagosSimulada(PasarelaPagos):

@@ -100,4 +100,4 @@ def construir_sistema(repositorio: str = "memoria") -> Sistema:
     sms = NotificadorMensajeTexto(traza)
     return Sistema(RedSimulada(balanceador), balanceador, instancias, reloj, traza, calendarios, cache, cola, correo, sms,
                    pasarela, TrabajadorNotificaciones(cola, {"N": correo, "S": sms}, traza),
-                   TrabajadorPagos(cola, servicio_pagos), VencerOfertas(s))
+                   TrabajadorPagos(cola, servicio_pagos, traza), VencerOfertas(s))

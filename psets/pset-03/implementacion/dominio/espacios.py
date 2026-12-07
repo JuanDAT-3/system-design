@@ -91,6 +91,8 @@ class Piso(EspacioCompuesto):
 class Recurso(Espacio):
     """Hoja del árbol: lo que se reserva. Tiene su propio calendario."""
 
+    requiere_garantia = False
+
     def partes(self) -> list[str]:
         return ["unica"]
 
@@ -99,6 +101,10 @@ class Recurso(Espacio):
 
     def validar_franja(self, franja: Franja) -> None:
         pass
+
+    def validar_parte(self, parte: str) -> None:
+        if parte not in self.partes():
+            raise ValorInvalidoError(f"{self.nombre} no tiene la parte '{parte}'")
 
     def buscar_libres(self, franja, calendarios):
         calendario = calendarios(self.id)
@@ -112,6 +118,8 @@ class Recurso(Espacio):
 
 
 class Cancha(Recurso):
+    requiere_garantia = True
+
     def validar_franja(self, franja):
         if franja.inicio.minute != 0 or franja.duracion_min % 60:
             raise ValorInvalidoError("Las canchas se reservan por horas completas")

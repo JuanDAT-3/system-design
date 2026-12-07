@@ -44,6 +44,10 @@ class RepositorioSolicitantes(ABC):
     def obtener(self, id_usuario: str) -> Solicitante:
         raise NotImplementedError
 
+    @abstractmethod
+    def guardar(self, solicitante: Solicitante) -> None:
+        raise NotImplementedError
+
 
 class RepositorioGarantias(ABC):
     @abstractmethod

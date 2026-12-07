@@ -14,6 +14,10 @@ class RecursoNoDisponibleError(ReglaDeNegocioError):
     pass
 
 
+class RecursoBloqueadoError(RecursoNoDisponibleError):
+    pass
+
+
 class LimiteDiarioError(ReglaDeNegocioError):
     pass
 

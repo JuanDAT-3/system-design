@@ -1,6 +1,7 @@
 import copy
 import json
 import threading
+import time
 
 from casos_de_uso.puertos import (RepositorioCalendarios, RepositorioGarantias, RepositorioListasEspera,
                                   RepositorioSolicitantes)
@@ -10,24 +11,30 @@ from dominio.lista_espera import ListaEspera
 
 
 class RepositorioCalendariosMemoria(RepositorioCalendarios):
-    """Adaptador en memoria. Guarda copias serializadas para comportarse como una base de datos."""
+    """Adaptador en memoria. Guarda copias serializadas para comportarse como una base de datos.
+    La latencia simula el viaje de red a la base de datos (sirve para provocar lecturas simultáneas)."""
 
     def __init__(self):
         self._datos: dict[str, str] = {}
         self._candado = threading.Lock()
         self.lecturas = 0
+        self.conflictos = 0
+        self.latencia = 0.0
 
     def obtener(self, id_recurso):
+        time.sleep(self.latencia)
         with self._candado:
             self.lecturas += 1
             crudo = self._datos.get(id_recurso)
         return CalendarioRecurso.desde_dict(json.loads(crudo)) if crudo else CalendarioRecurso(id_recurso)
 
     def guardar(self, calendario):
+        time.sleep(self.latencia)
         with self._candado:
             crudo = self._datos.get(calendario.id_recurso)
             actual = json.loads(crudo)["version"] if crudo else 0
             if actual != calendario.version:
+                self.conflictos += 1
                 raise ConflictoDeVersionError(calendario.id_recurso)
             calendario.version += 1
             self._datos[calendario.id_recurso] = json.dumps(calendario.a_dict())
@@ -66,6 +73,9 @@ class RepositorioSolicitantesMemoria(RepositorioSolicitantes):
 
     def obtener(self, id_usuario):
         return self._solicitantes[id_usuario]
+
+    def guardar(self, solicitante):
+        self._solicitantes[solicitante.id_usuario] = solicitante
 
 
 class RepositorioGarantiasMemoria(RepositorioGarantias):

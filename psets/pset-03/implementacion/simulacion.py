@@ -1,5 +1,6 @@
 import io
 import json
+import threading
 from contextlib import redirect_stdout
 
 from adaptadores.api import Solicitud
@@ -124,7 +125,7 @@ def escenario_6():
     s.sms.caido = False
     entregar_avisos(s)
     print("\nSofía reserva la Cancha Sur 1 a las 20:00, pero su número no existe:")
-    s.sms.numeros_invalidos.add("Sofía")
+    s.sms.numeros_invalidos.add("+593990000006")
     http(s, "POST", "/v2/reservas", {"usuario": "U6", "recurso": "CS1", "fecha": DIA, "inicio": "20:00", "duracion_min": 60}, "e6-sofia")
     for _ in range(3):
         entregar_avisos(s)
@@ -213,9 +214,49 @@ def escenario_11():
     print(f"  Las dos salidas son idénticas: {normalizar(salidas['memoria']) == normalizar(salidas['sqlite'])}")
 
 
+def simultaneas(sistema, solicitudes):
+    """Envía todas las solicitudes a la vez, cada una desde su propio hilo."""
+    salida = [None] * len(solicitudes)
+    largada = threading.Barrier(len(solicitudes))
+
+    def enviar(i, cuerpo, clave):
+        largada.wait()
+        salida[i] = sistema.red.enviar(Solicitud("POST", "/v2/reservas", cuerpo, {"Idempotency-Key": clave}))
+
+    hilos = [threading.Thread(target=enviar, args=(i, c, k)) for i, (c, k) in enumerate(solicitudes)]
+    sistema.traza.silencio = True
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join()
+    sistema.traza.silencio = False
+    return salida
+
+
+def escenario_12():
+    titulo("Escenario 12: solicitudes simultáneas por el balanceador")
+    s = construir_sistema()
+    s.calendarios.latencia = 0.05
+    franja = {"recurso": "S-102", "fecha": DIA, "inicio": "16:00", "duracion_min": 60}
+    print("Ana y Bruno piden la Sala 102 a las 16:00 en el mismo instante:")
+    r = simultaneas(s, [(dict(franja, usuario="U1"), "e12-ana"), (dict(franja, usuario="U2"), "e12-bruno")])
+    for resp in r:
+        print(f"  <- {resp.codigo} {json.dumps(resp.cuerpo, ensure_ascii=False)}  ({resp.instancia})")
+    print(f"  Confirmadas: {sum(x.codigo == 201 for x in r)}, rechazadas: {sum(x.codigo == 409 for x in r)}")
+    print(f"  Las dos leyeron la versión 0; la segunda en guardar recibió un conflicto de versión, recargó y vio la franja ocupada")
+    print("\nDiego pide 3 reservas de la Sala 201 en el mismo instante desde dos teléfonos:")
+    pedidos = [({"usuario": "U4", "recurso": "S-201", "fecha": DIA, "inicio": h, "duracion_min": 60}, f"e12-{h}")
+               for h in ("08:00", "10:00", "12:00")]
+    r = simultaneas(s, pedidos)
+    for resp in r:
+        print(f"  <- {resp.codigo} {json.dumps(resp.cuerpo, ensure_ascii=False)}  ({resp.instancia})")
+    print(f"  Reservas de Diego en la Sala 201 ese día: {sum(x.codigo == 201 for x in r)} (nunca más de 2)")
+    print(f"  Conflictos de versión resueltos con reintento en todo el escenario: {s.calendarios.conflictos}")
+
+
 def main():
     for escenario in (escenario_1, escenario_2, escenario_3, escenario_4, escenario_5, escenario_6,
-                      escenario_7, escenario_8, escenario_9, escenario_10, escenario_11):
+                      escenario_7, escenario_8, escenario_9, escenario_10, escenario_11, escenario_12):
         escenario()
     print("\nSimulación completa.")
 

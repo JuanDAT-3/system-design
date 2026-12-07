@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from dominio.configuracion import ConfiguracionReglas
-from dominio.errores import LimiteDiarioError, RecursoNoDisponibleError, ReservaNoActivaError
+from dominio.errores import LimiteDiarioError, RecursoBloqueadoError, RecursoNoDisponibleError, ReservaNoActivaError
 from dominio.espacios import partes_en_conflicto
 from dominio.eventos import LIBERADA, OCUPADA, EventoCalendario, ObservadorCalendario
 from dominio.franja import Franja
@@ -10,7 +10,7 @@ from dominio.reserva import TIPOS_RESERVA, Reserva, VistaReserva
 
 
 class CalendarioRecurso:
-    """Protege: no hay solapes y nadie tiene más de 2 reservas al día en el recurso."""
+    """Raíz de agregado. Protege: no hay solapes y nadie tiene más de 2 reservas al día en el recurso."""
 
     def __init__(self, id_recurso: str, version: int = 0):
         self.id_recurso = id_recurso
@@ -47,13 +47,17 @@ class CalendarioRecurso:
         return sum(1 for r in self._reservas
                    if r.activa and r.id_solicitante == id_solicitante and r.franja.inicio.date() == dia)
 
+    def verificar_disponibilidad(self, franja: Franja, parte: str, rol) -> list[Reserva]:
+        """Devuelve las reservas que se desplazarían; si la franja no se puede tomar, lanza el error."""
+        if self._bloqueada(franja):
+            raise RecursoBloqueadoError(f"{self.id_recurso} está bloqueado en {franja}")
+        conflictos = self._conflictos(franja, parte)
+        if conflictos and not all(c.puede_ser_desplazada_por(rol, franja.inicio.time()) for c in conflictos):
+            raise RecursoNoDisponibleError(f"{self.id_recurso} no está disponible en {franja}")
+        return conflictos
+
     def reservar(self, reserva: Reserva, rol) -> list[VistaReserva]:
-        if self._bloqueada(reserva.franja):
-            raise RecursoNoDisponibleError(f"{self.id_recurso} está bloqueado en {reserva.franja}")
-        conflictos = self._conflictos(reserva.franja, reserva.parte)
-        hora = reserva.franja.inicio.time()
-        if conflictos and not all(c.puede_ser_desplazada_por(rol, hora) for c in conflictos):
-            raise RecursoNoDisponibleError(f"{self.id_recurso} no está disponible en {reserva.franja}")
+        conflictos = self.verificar_disponibilidad(reserva.franja, reserva.parte, rol)
         limite = ConfiguracionReglas().max_reservas_por_dia
         if self.reservas_del_dia(reserva.id_solicitante, reserva.franja.inicio.date()) >= limite:
             raise LimiteDiarioError(f"{reserva.id_solicitante} ya tiene {limite} reservas en {self.id_recurso} ese día")

@@ -1,5 +1,5 @@
 from casos_de_uso.puertos import GeneradorIds, PasarelaPagos, Reloj, RepositorioGarantias, ServicioPagos, Trazador
-from dominio.pagos import Dinero, Garantia
+from dominio.pagos import Dinero, EstadoGarantia, Garantia
 from dominio.reserva import ResultadoReserva
 
 
@@ -32,6 +32,9 @@ class ServicioGarantias(ServicioPagos):
         garantia = self.garantias.por_reserva(mensaje["id_reserva"])
         if garantia is None:
             t(f"[Pagos] {mensaje['id_reserva']} no tiene garantía cobrada: nada que hacer")
+            return
+        if garantia.estado is not EstadoGarantia.COBRADA:
+            t(f"[Pagos] El resultado de {garantia.id_reserva} ya se aplicó: se ignora el mensaje repetido")
             return
         resultado = ResultadoReserva(mensaje["resultado"])
         accion = garantia.aplicar_resultado(resultado)

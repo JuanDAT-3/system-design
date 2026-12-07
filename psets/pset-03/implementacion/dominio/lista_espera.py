@@ -42,7 +42,7 @@ class Oferta:
 
 
 class ListaEspera:
-    """Una lista por recurso, parte y franja. Orden de llegada y una oferta vigente a la vez."""
+    """Raíz de agregado: una lista por recurso, parte y franja. Orden de llegada y una oferta vigente a la vez."""
 
     def __init__(self, id_recurso: str, parte: str, franja: Franja):
         self.id_recurso = id_recurso
@@ -85,11 +85,19 @@ class ListaEspera:
         oferta = self.oferta_vigente()
         if oferta is None:
             return None
-        if oferta.id_solicitante == id_solicitante:
+        if oferta.id_solicitante != id_solicitante:
+            oferta.cerrar()
+            return "cerrada", oferta
+        if ahora < oferta.vence_en:
             oferta.aceptar(ahora)
             return "aceptada", oferta
-        oferta.cerrar()
-        return "cerrada", oferta
+        oferta.vencer(ahora)
+        return "vencida", oferta
+
+    def cerrar_oferta_de(self, id_solicitante: str) -> None:
+        oferta = self.oferta_vigente()
+        if oferta and oferta.id_solicitante == id_solicitante:
+            oferta.cerrar()
 
     def estado_oferta_de(self, id_solicitante: str) -> EstadoOferta | None:
         ofertas = [o for o in self._ofertas if o.id_solicitante == id_solicitante]

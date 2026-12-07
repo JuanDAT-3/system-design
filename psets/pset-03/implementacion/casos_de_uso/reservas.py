@@ -1,9 +1,10 @@
 from casos_de_uso.servicios import Servicios
 from dominio.calendario import CalendarioRecurso
+from dominio.configuracion import ConfiguracionReglas
 from dominio.errores import (ConflictoDeVersionError, HorarioNoPermitidoError, LimiteDiarioError,
-                             OperacionNoAutorizadaError, RecursoNoDisponibleError, ReservaNoActivaError,
-                             SolicitanteSuspendidoError, ValorInvalidoError)
-from dominio.espacios import Cancha
+                             OperacionNoAutorizadaError, RecursoBloqueadoError, RecursoNoDisponibleError,
+                             ReglaDeNegocioError, ReservaNoActivaError, SolicitanteSuspendidoError,
+                             ValorInvalidoError)
 from dominio.franja import Franja
 from dominio.politicas import EstadoReserva
 from dominio.reserva import ANULACION, ResultadoReserva, VistaReserva
@@ -45,65 +46,69 @@ class ReservarRecurso:
     def __init__(self, s: Servicios):
         self.s = s
 
-    def ejecutar(self, id_usuario: str, id_recurso: str, parte: str, franja: Franja, cu: str = "CU-1") -> VistaReserva:
+    def ejecutar(self, id_usuario: str, id_recurso: str, parte: str | None, franja: Franja, cu: str = "CU-1") -> VistaReserva:
         t = self.s.traza.paso
+        es_cu1 = cu == "CU-1"
+        t1 = t if es_cu1 else (lambda texto: None)
         ahora = self.s.reloj.ahora()
         solicitante = self.s.solicitantes.obtener(id_usuario)
         recurso = self.s.recurso(id_recurso)
-        nombre = recurso.nombre_parte(parte)
-        if cu == "CU-1":
-            t(f"[CU-1] 1. {solicitante.nombre} ({solicitante.rol.nombre}) solicita reservar {nombre} para {franja}")
-            t("[CU-1] 2. Se verifica que no esté suspendido")
+        parte = parte or recurso.partes()[0]
+        t1(f"[CU-1] 1. {solicitante.nombre} ({solicitante.rol.nombre}) solicita reservar {recurso.nombre_parte(parte)} para {franja}")
+        t1("[CU-1] 2. Se verifica que no esté suspendido")
         if solicitante.esta_suspendido(ahora):
-            t("[CU-1] 2a. Solicitante suspendido: se rechaza")
+            t1("[CU-1] 2a. Solicitante suspendido: se rechaza")
             raise SolicitanteSuspendidoError(f"{solicitante.nombre} está suspendido")
-        if cu == "CU-1":
-            t(f"[CU-1] 3. Se valida el horario de {recurso.sede.nombre} y el bloque permitido del recurso")
+        t1(f"[CU-1] 3. Se valida el horario de {recurso.sede.nombre} y el bloque permitido del recurso")
         try:
             recurso.sede.validar_horario(franja)
         except HorarioNoPermitidoError:
-            t("[CU-1] 3a. Fuera del horario de la sede: se rechaza")
+            t1("[CU-1] 3a. Fuera del horario de la sede: se rechaza")
             raise
         try:
+            recurso.validar_parte(parte)
             recurso.validar_franja(franja)
         except ValorInvalidoError:
-            t("[CU-1] 3b. La franja no cumple el bloque del recurso: se rechaza")
+            t1("[CU-1] 3b. La franja o la parte no son válidas para el recurso: se rechaza")
             raise
-        requiere = solicitante.rol.paga_garantia and isinstance(recurso, Cancha)
+        requiere = solicitante.rol.paga_garantia and recurso.requiere_garantia
         for intento in range(1, self.INTENTOS + 1):
             calendario = self.s.calendario(id_recurso)
-            if cu == "CU-1":
-                t(f"[CU-1] 4. Se verifica la disponibilidad en el calendario de {recurso.nombre} (versión {calendario.version})")
+            t1(f"[CU-1] 4. Se verifica la disponibilidad en el calendario de {recurso.nombre} (versión {calendario.version})")
+            try:
+                calendario.verificar_disponibilidad(franja, parte, solicitante.rol)
+            except RecursoBloqueadoError:
+                t1("[CU-1] 4a/4b. El recurso está bloqueado (mantenimiento o evento): se rechaza")
+                raise
+            except RecursoNoDisponibleError:
+                if intento > 1:
+                    t1("[CU-1] 6a. Otra solicitud confirmó la franja primero: se rechaza")
+                elif parte == "completa":
+                    t1("[CU-1] 4d. La cancha completa requiere ambas mitades libres: no se reserva ninguna")
+                else:
+                    t1("[CU-1] 4c. Franja ocupada: se rechaza y se ofrece unirse a la lista de espera")
+                raise
             reserva = solicitante.rol.creador_reserva.crear(self.s.ids.siguiente("R"), id_recurso, parte, franja,
                                                             id_usuario, requiere)
-            if cu == "CU-1":
-                t(f"[CU-1] 5. Se crea la reserva {reserva.id_reserva} de tipo '{reserva.tipo}'")
+            t1(f"[CU-1] 5. Se crea la reserva {reserva.id_reserva} de tipo '{reserva.tipo}'")
             try:
                 desplazadas = calendario.reservar(reserva, solicitante.rol)
-            except RecursoNoDisponibleError:
-                if parte == "completa":
-                    t("[CU-1] 4d. La cancha completa requiere ambas mitades libres: no se reserva ninguna")
-                elif intento > 1:
-                    t("[CU-1] 6a. Otra solicitud confirmó la franja primero: se rechaza")
-                else:
-                    t("[CU-1] 4c. Franja ocupada: se rechaza y se ofrece unirse a la lista de espera")
-                raise
             except LimiteDiarioError:
-                t(f"[CU-1] 6b. Ya tiene 2 reservas en {recurso.nombre} ese día: el agregado rechaza sin cambiar nada")
+                t1(f"[CU-1] 6b. Ya tiene 2 reservas en {recurso.nombre} ese día: el agregado rechaza sin cambiar nada")
                 raise
             try:
                 self.s.calendarios.guardar(calendario)
             except ConflictoDeVersionError:
-                t("[CU-1] 6. Otro servidor guardó el calendario antes: se recarga y se vuelve a verificar")
+                t1("[CU-1] 6. Otro servidor guardó el calendario antes: se recarga y se vuelve a verificar")
                 continue
             calendario.publicar_eventos()
-            t(f"[{cu}] {'6' if cu == 'CU-1' else '3'}. Se registra {reserva.id_reserva} en el calendario (avisa \"ocupada\")")
+            t(f"[{cu}] {'6' if es_cu1 else '3'}. Se registra {reserva.id_reserva} en el calendario (avisa \"ocupada\")")
             for d in desplazadas:
-                t(f"[CU-1] 6c. {d.id_reserva} queda DesplazadaPorPrioridad (sin penalidad)")
+                t1(f"[CU-1] 6c. {d.id_reserva} queda DesplazadaPorPrioridad (sin penalidad)")
                 self.s.avisar(d.id_solicitante, f"Su reserva {d.id_reserva} fue desplazada por prioridad", id_recurso)
                 if d.requiere_garantia:
                     self.s.cola.publicar("pagos", {"id_reserva": d.id_reserva, "resultado": ResultadoReserva.ANULACION.value})
-            if cu != "CU-1":
+            if not es_cu1:
                 return reserva.vista()
             if requiere:
                 t("[CU-1] 7. La reserva requiere garantía de $5: queda a la espera del cobro (POST /v2/pagos)")
@@ -131,17 +136,30 @@ class PagarGarantia:
         t = self.s.traza.paso
         id_recurso = self.s.calendarios.recurso_de(id_reserva)
         vista = self.s.calendarios.obtener(id_recurso).obtener(id_reserva)
+        if vista.id_solicitante != id_pagador:
+            raise OperacionNoAutorizadaError(f"{id_pagador} no es el dueño de {id_reserva}")
+        if vista.estado is not EstadoReserva.ACTIVA:
+            raise ReservaNoActivaError(f"{id_reserva} está {vista.estado.value}")
+        if not vista.requiere_garantia:
+            raise ReglaDeNegocioError(f"{id_reserva} no requiere garantía")
+        if monto_centavos != ConfiguracionReglas().garantia_centavos:
+            raise ValorInvalidoError("La garantía es de 500 centavos")
         t(f"[CU-1] 7. Se cobra la garantía de {id_reserva} con la clave de idempotencia '{clave}'")
         resultado = self.s.pagos.cobrar(id_reserva, id_pagador, monto_centavos, clave)
-        if not resultado["aprobado"]:
-            t("[CU-1] 7b. La pasarela rechazó el cobro: se anula la reserva y se libera la franja")
+        if resultado["aprobado"]:
+            self.reservar.confirmar(vista)
+            return resultado
+        t("[CU-1] 7b. La pasarela rechazó el cobro: se anula la reserva y se libera la franja")
+        for _ in range(ReservarRecurso.INTENTOS):
             calendario = self.s.calendario(id_recurso)
             calendario.cancelar(id_reserva, self.s.reloj.ahora(), ANULACION)
-            self.s.calendarios.guardar(calendario)
+            try:
+                self.s.calendarios.guardar(calendario)
+            except ConflictoDeVersionError:
+                continue
             calendario.publicar_eventos()
             return resultado
-        self.reservar.confirmar(vista)
-        return resultado
+        raise ConflictoDeVersionError(id_recurso)
 
 
 class CancelarReserva:
@@ -171,13 +189,22 @@ class CancelarReserva:
         t(f"[CU-2] 3. Se obtiene la política de cancelación: {nombre_politica}")
         horas = (vista.franja.inicio - ahora).total_seconds() / 3600
         t(f"[CU-2] 4. Tiempo restante hasta el inicio: {horas:.1f} h")
-        cancelada = calendario.cancelar(id_reserva, ahora, politica)
-        self.s.calendarios.guardar(calendario)
+        for _ in range(ReservarRecurso.INTENTOS):
+            cancelada = calendario.cancelar(id_reserva, ahora, politica)
+            try:
+                self.s.calendarios.guardar(calendario)
+                break
+            except ConflictoDeVersionError:
+                t("[CU-2] 6. Otro servidor guardó el calendario antes: se recarga y se vuelve a aplicar")
+                calendario = self.s.calendario(id_recurso)
+        else:
+            raise ConflictoDeVersionError(id_recurso)
         t(f"[CU-2] 5. Resultado: {cancelada.estado.value}")
         t("[CU-2] 6. Se registra el estado y se libera la franja (el calendario avisa \"liberada\")")
         propietario = self.s.solicitantes.obtener(vista.id_solicitante)
         if cancelada.estado is EstadoReserva.NO_SHOW:
             suspendido = propietario.registrar_no_show(ahora)
+            self.s.solicitantes.guardar(propietario)
             t(f"[CU-2] 7. Se registra el no-show de {propietario.nombre} ({propietario.no_shows_del_mes(ahora)} en el mes)")
             if suspendido:
                 t(f"[CU-2] 7a. {propietario.nombre} queda suspendido 7 días")
